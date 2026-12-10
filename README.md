@@ -157,6 +157,18 @@ The S3 backend uses `use_lockfile = true` for native state locking, so **no Dyna
 
 **Cross-boundary references are literal strings, not remote state.** An ApplicationInstance names its cluster as `cluster = "kafka-dev"`, not via a `terraform_remote_state` data source. This is deliberate: a data source would require every application team's IAM role to have read access to the platform state, undermining the isolation above. The cost is that renaming a cluster requires a matching edit in the modules that reference it.
 
+### Protect the workflows
+
+A pull request run uses the workflow files from the PR's own branch, with the secrets of whichever GitHub Environment those files name. Branch protection and CODEOWNERS only control what merges, not what runs. Without more, anyone with write access could push a branch whose workflow prints the `platform` AdminToken. Block that with a **push ruleset**:
+
+- **Target:** all branches. Push rulesets cover the whole repository and its forks.
+- **Rule:** Restrict file paths, `.github/**/*`, which covers the workflows and CODEOWNERS.
+- **Bypass list:** the platform team.
+
+Changes to `.github/` then only come from the platform team. This relies on every credential being an environment secret, never a repository secret, and on each IAM role's OIDC trust being pinned to its environment, as described above.
+
+On GitLab, keep the CI/CD configuration in a separate project the platform team controls (a CI/CD configuration file in another project, or a pipeline execution policy), and keep the tokens in protected environments.
+
 ### Application groups and API keys
 
 An ApplicationGroup can grant permissions on *any* instance of its application, so a dev instance key that manages groups could grant someone access to prod. This repo therefore uses three kinds of credential, and never lets an instance key touch ApplicationGroups:
