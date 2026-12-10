@@ -64,9 +64,11 @@ jobs:
           aws-region: us-east-1
 
       - name: Install Conduktor CLI
+        env:
+          CTL_VERSION: v0.10.0
         run: |
-          curl -sL https://github.com/conduktor/ctl/releases/latest/download/conduktor-linux-amd64 -o conduktor
-          chmod +x conduktor
+          curl -fsSL "https://github.com/conduktor/ctl/releases/download/${CTL_VERSION}/conduktor-${CTL_VERSION}-linux-amd64.tar.gz" \
+            | tar xz conduktor
           sudo mv conduktor /usr/local/bin/
 
       - name: ${{ github.event_name == 'pull_request' && 'Plan' || 'Apply' }} application groups

@@ -124,7 +124,7 @@ An ApplicationGroup can grant permissions on *any* instance of its application, 
 | Application API key | An owner of the application | Reads the application and manages its ApplicationGroups across every instance; no Kafka resources, can't create keys. Goes through ResourcePolicies | `apply-app-groups.yml` |
 | Application instance API key | An owner of the application | Kafka resources of one instance | `apply-apps.yml` |
 
-Because an application API key reaches every instance, keep it in the `<app>` GitHub Environment only, and consider restricting that environment to the `main` branch with required reviewers. Requires Console 1.49.0 or later. See [Secure application groups across environments](https://docs.conduktor.io/guide/tutorials/secure-application-groups).
+Because an application API key reaches every instance, keep it in the `<app>` GitHub Environment only, and consider adding required reviewers to that environment. Don't restrict it to the `main` branch: PR dry-runs use the same environment. Requires Console 1.49.0 or later. See [Secure application groups across environments](https://docs.conduktor.io/guide/tutorials/secure-application-groups).
 
 #### Turn on strict application group security
 
