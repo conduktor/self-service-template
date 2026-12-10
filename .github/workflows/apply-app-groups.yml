@@ -73,8 +73,14 @@ jobs:
 
       - name: ${{ github.event_name == 'pull_request' && 'Plan' || 'Apply' }} application groups
         run: |
+          TARGET="applications/${{ needs.detect.outputs.app }}/application-groups.yml"
+          # A deleted file becomes an empty folder, so state deletes its groups.
+          if [ ! -e "$TARGET" ]; then
+            echo "::notice::$TARGET was deleted; its application groups will be removed"
+            TARGET=$(mktemp -d)
+          fi
           conduktor apply \
-            -f "applications/${{ needs.detect.outputs.app }}/application-groups.yml" \
+            -f "$TARGET" \
             --enable-state \
             ${{ github.event_name == 'pull_request' && '--dry-run' || '' }}
         env:

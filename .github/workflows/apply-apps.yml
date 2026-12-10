@@ -82,8 +82,14 @@ jobs:
 
       - name: ${{ github.event_name == 'pull_request' && 'Plan' || 'Apply' }} resources
         run: |
+          TARGET="applications/${{ needs.detect.outputs.app }}/${{ needs.detect.outputs.instance }}"
+          # A deleted instance folder becomes an empty one, so state deletes its resources.
+          if [ ! -e "$TARGET" ]; then
+            echo "::notice::$TARGET was deleted; its resources will be removed"
+            TARGET=$(mktemp -d)
+          fi
           conduktor apply \
-            -f "applications/${{ needs.detect.outputs.app }}/${{ needs.detect.outputs.instance }}" \
+            -f "$TARGET" \
             --parallelism 5 \
             --enable-state \
             ${{ github.event_name == 'pull_request' && '--dry-run' || '' }}
