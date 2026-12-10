@@ -107,7 +107,7 @@ The repo ships with `dev` and `prod` as example instance names, but `dev`/`stag`
   - `apply-app-groups.yml` -- ApplicationToken, detects the changed `applications/<app>/application-groups.yml` and selects the `<app>` GitHub Environment. Changes must be scoped to a single application per PR. See "Application groups and API keys" below.
 - **Policy exceptions** go in `platform/exceptions/<app>/<instance>/`. The platform workflow applies them with an AdminToken, bypassing policy validation. Application teams open the PR; only the platform team can approve (CODEOWNERS).
 - **State management** is enabled via `--enable-state`. Resources removed from YAML are deleted from Conduktor on the next apply. Each app/instance has an isolated state file (see State Isolation below).
-- **Decommissioning** works the same way: deleting an `applications/<app>/<instance>/` folder, or an `application-groups.yml`, deletes everything its state tracks. Merge that before the platform team removes the ApplicationInstance or Application, because deleting those also deletes their API keys, and the workflow can no longer clean up.
+- **Decommissioning** works the same way: deleting an `applications/<app>/<instance>/` folder, or an `application-groups.yml`, deletes everything its state tracks. Merge that before the platform team removes the ApplicationInstance or Application: deleting an ApplicationInstance revokes its API keys, so the workflow could no longer clean up.
 
 ### State Isolation
 
