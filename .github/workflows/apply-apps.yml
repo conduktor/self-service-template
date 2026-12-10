@@ -2,9 +2,9 @@ name: Apply Application Resources
 on:
   push:
     branches: [main]
-    paths: ['applications/**']
+    paths: ['applications/*/*/**'] # instance folders only; application-groups.yml has its own workflow
   pull_request:
-    paths: ['applications/**']
+    paths: ['applications/*/*/**']
 
 permissions:
   id-token: write
@@ -31,8 +31,9 @@ jobs:
             HEAD=${{ github.sha }}
           fi
 
+          # NF>=4 skips application-level files such as applications/<app>/application-groups.yml
           TARGETS=$(git diff --name-only "$BASE" "$HEAD" -- applications/ \
-            | awk -F'/' 'NF>=3 {print $2 "/" $3}' \
+            | awk -F'/' 'NF>=4 {print $2 "/" $3}' \
             | sort -u)
 
           if [ -z "$TARGETS" ]; then
@@ -72,15 +73,23 @@ jobs:
           aws-region: us-east-1
 
       - name: Install Conduktor CLI
+        env:
+          CTL_VERSION: v0.10.0
         run: |
-          curl -sL https://github.com/conduktor/ctl/releases/latest/download/conduktor-linux-amd64 -o conduktor
-          chmod +x conduktor
+          curl -fsSL "https://github.com/conduktor/ctl/releases/download/${CTL_VERSION}/conduktor-${CTL_VERSION}-linux-amd64.tar.gz" \
+            | tar xz conduktor
           sudo mv conduktor /usr/local/bin/
 
       - name: ${{ github.event_name == 'pull_request' && 'Plan' || 'Apply' }} resources
         run: |
+          TARGET="applications/${{ needs.detect.outputs.app }}/${{ needs.detect.outputs.instance }}"
+          # A deleted instance folder becomes an empty one, so state deletes its resources.
+          if [ ! -e "$TARGET" ]; then
+            echo "::notice::$TARGET was deleted; its resources will be removed"
+            TARGET=$(mktemp -d)
+          fi
           conduktor apply \
-            -f "applications/${{ needs.detect.outputs.app }}/${{ needs.detect.outputs.instance }}" \
+            -f "$TARGET" \
             --parallelism 5 \
             --enable-state \
             ${{ github.event_name == 'pull_request' && '--dry-run' || '' }}
