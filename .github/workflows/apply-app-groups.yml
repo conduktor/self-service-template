@@ -7,10 +7,14 @@ name: Apply Application Groups
 # See https://docs.conduktor.io/guide/tutorials/secure-application-groups
 #
 # Application API keys go through ResourcePolicies, so this applies on approval
-# for the same reason apply-apps.yml does.
+# for the same reason apply-apps.yml does. The merge gate is the commit status
+# `conduktor/apply-app-groups`, set the same way: success when the PR touches no
+# application-level root module, pending until an approved apply, then success or
+# failure. Skipped runs (non-approval reviews) never touch it. That's also why
+# pull_request has no paths filter: a required status that is never set would
+# block the PR forever.
 on:
   pull_request:
-    paths: ['applications/*/*']
   pull_request_review:
     types: [submitted]
   push:
@@ -20,10 +24,13 @@ on:
 permissions:
   id-token: write
   contents: read
+  statuses: write
 
 env:
   AWS_REGION: us-east-1
   TF_IN_AUTOMATION: "1"
+  STATUS_CONTEXT: conduktor/apply-app-groups
+  GH_TOKEN: ${{ github.token }}
 
 jobs:
   detect:
@@ -39,6 +46,13 @@ jobs:
 
       - id: find
         run: |
+          status() {
+            [ "${{ github.event_name }}" = "push" ] && return 0
+            gh api "repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
+              -f state="$1" -f context="$STATUS_CONTEXT" -f description="$2" \
+              -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null
+          }
+
           if [ "${{ github.event_name }}" = "push" ]; then
             BASE=${{ github.event.before }}
             HEAD=${{ github.sha }}
@@ -53,24 +67,34 @@ jobs:
             | sort -u)
 
           if [ -z "$TARGETS" ]; then
-            # pull_request_review has no `paths` filter, so approvals of PRs
-            # that don't touch applications/<app>/* land here -- nothing to do.
-            if [ "${{ github.event_name }}" = "pull_request_review" ]; then
-              echo "Approved PR does not touch an application's groups; nothing to apply."
-              exit 0
+            if [ "${{ github.event_name }}" = "push" ]; then
+              echo "::error::No application-level changes detected under applications/<app>/"
+              exit 1
             fi
-            echo "::error::No application-level changes detected under applications/<app>/"
-            exit 1
+            # pull_request and pull_request_review have no paths filter, so
+            # PRs that don't touch applications/<app>/* land here -- nothing to do.
+            status success "No application group changes"
+            echo "PR does not touch an application's groups; nothing to apply."
+            exit 0
           fi
 
           COUNT=$(echo "$TARGETS" | wc -l)
           if [ "$COUNT" -ne 1 ]; then
+            status failure "Changes must be scoped to a single application"
             echo "::error::Changes must be scoped to a single application. Found: $TARGETS"
             exit 1
           fi
 
-          echo "app=$TARGETS" >> "$GITHUB_OUTPUT"
-          echo "Detected target: $TARGETS"
+          APP=$TARGETS
+
+          if [ "${{ github.event_name }}" = "pull_request_review" ]; then
+            status pending "Applying $APP application groups"
+          else
+            status pending "Approve the PR to apply $APP application groups"
+          fi
+
+          echo "app=$APP" >> "$GITHUB_OUTPUT"
+          echo "Detected target: $APP"
 
   apply:
     needs: detect
@@ -78,6 +102,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: ${{ needs.detect.outputs.app }}
     # Queue rather than fail when two approvals for the same app land together.
+    # The S3 lockfile would otherwise reject the second run.
     concurrency:
       group: apply-app-groups-${{ needs.detect.outputs.app }}
       cancel-in-progress: false
@@ -122,7 +147,7 @@ jobs:
 
       # This is where ResourcePolicy violations surface, as
       #   Policies check failed: - <policy>: <errorMessage>
-      # A failed apply fails the check and blocks the merge.
+      # A failed apply sets the status to failure and blocks the merge.
       - name: Terraform apply (on approval)
         if: github.event_name == 'pull_request_review'
         run: terraform apply -input=false -no-color -auto-approve tfplan
@@ -146,3 +171,20 @@ jobs:
         env:
           CDK_BASE_URL: ${{ vars.CDK_BASE_URL }}
           CDK_API_KEY: ${{ secrets.CDK_API_KEY }}
+
+      - name: Report status
+        if: always() && github.event_name != 'push'
+        working-directory: .
+        run: |
+          if [ "${{ job.status }}" = "success" ] && [ "${{ github.event_name }}" = "pull_request_review" ]; then
+            STATE=success; DESC="Applied ${{ needs.detect.outputs.app }} application groups"
+          elif [ "${{ job.status }}" = "success" ]; then
+            exit 0 # plan only; stays pending until an approved apply
+          elif [ "${{ github.event_name }}" = "pull_request_review" ]; then
+            STATE=failure; DESC="Apply failed; fix and re-approve"
+          else
+            STATE=failure; DESC="Plan failed"
+          fi
+          gh api "repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
+            -f state="$STATE" -f context="$STATUS_CONTEXT" -f description="$DESC" \
+            -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null

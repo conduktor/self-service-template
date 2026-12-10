@@ -129,6 +129,12 @@ Once an apply runs before merge, `main` is no longer the only record of what is 
 - **A policy failure can leave a PR partly applied.** Terraform applies resources independently. If one of three topics is rejected, the other two are already in Console and in state. Fix the rejected resource and approve again. The next apply only touches what's left.
 - **Any approval from someone with write access triggers the apply**, whether or not they are a CODEOWNER. The CODEOWNERS rule only affects what can merge, not what fires the workflow.
 
+#### The merge gate is a commit status
+
+`apply-apps.yml` and `apply-app-groups.yml` each set their own commit status on the PR's head commit, `conduktor/apply-apps` and `conduktor/apply-app-groups`. It starts as success when the PR doesn't touch that workflow's root modules, and as pending when it does. An approved apply then sets it to success or failure. Both workflows run on every PR, with no paths filter, so each status is always set.
+
+The gate isn't the `apply` job's check, for two reasons. GitHub leaves a required check pending forever when its workflow is skipped by a paths filter. And every review, including a comment, starts the workflow, whose jobs are then skipped, and GitHub counts a skipped job as passing. A comment after a failed apply could turn the check green. A commit status is only written by the workflow's own steps, and a new push starts a new commit with no status.
+
 #### Required branch protection on `main`
 
 This model depends on these settings. Without them, the gaps above stay open:
@@ -136,7 +142,7 @@ This model depends on these settings. Without them, the gaps above stay open:
 - **Require a pull request before merging**, with at least one approval
 - **Dismiss stale pull request approvals when new commits are pushed**, and **Require approval of the most recent reviewable push**, so every commit that merges was applied at approval
 - **Require review from Code Owners**
-- **Require status checks to pass**, including the `apply` job, so a PR whose apply failed can't merge
+- **Require status checks to pass**, with the commit statuses `conduktor/apply-apps` and `conduktor/apply-app-groups` as required checks, so a PR whose apply failed, or hasn't run yet, can't merge
 - **Require branches to be up to date before merging**. The workflow plans against the PR merge ref (the PR combined with the current `main`), and this keeps that ref current
 
 To limit who can trigger an apply beyond repository write access, add **required reviewers** to each `<app>-<instance>` and `<app>` GitHub Environment. Each apply then waits for a deployment approval from a named team.
