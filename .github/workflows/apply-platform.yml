@@ -2,11 +2,9 @@ name: Apply Platform Resources
 on:
   push:
     branches: [main]
-    paths: ['platform/**']
-    paths-ignore: ['platform/clusters/**']
+    paths: ['platform/**', '!platform/clusters/**']
   pull_request:
-    paths: ['platform/**']
-    paths-ignore: ['platform/clusters/**']
+    paths: ['platform/**', '!platform/clusters/**']
 
 permissions:
   id-token: write

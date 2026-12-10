@@ -1,0 +1,57 @@
+# ApplicationGroups give people Console UI access to payments' resources.
+#
+# An ApplicationGroup can grant permissions on any instance of its application, so
+# this file lives at the application level, not in an instance folder. It's applied
+# by apply-app-groups.yml with an *application* API key, a credential scoped to the
+# application that can manage its ApplicationGroups but can't touch Kafka resources.
+# Application *instance* keys can't manage ApplicationGroups at all once Console runs
+# with strict application group security (CDK_APPLICATIONGROUPSTRICTSECURITY=true).
+# See https://docs.conduktor.io/guide/tutorials/secure-application-groups
+#
+# Application API keys go through ResourcePolicies, so appgroup-restrictions
+# (attached to the Application) still applies to everything in this file.
+---
+apiVersion: self-serve/v1
+kind: ApplicationGroup
+metadata:
+  application: payments
+  name: payments-dev-ui-permissions
+spec:
+  displayName: "Payments Developers"
+  description: "Payments developers get full access to payments resources in dev environment"
+  members: [] # Use externalGroups for IdP-managed membership
+  externalGroups:
+    - payments-devs
+  permissions:
+    - appInstance: payments-dev
+      resourceType: TOPIC
+      patternType: LITERAL
+      name: "*" # wildcard '*' is of course scoped to what this application instance owns
+      permissions:
+        - topicViewConfig
+        - topicConsume
+        - topicProduce
+        - topicEditConfig
+        - topicCreate
+        - topicDelete
+---
+# Grant the support team permission to read prod data in the UI
+apiVersion: self-serve/v1
+kind: ApplicationGroup
+metadata:
+  application: payments
+  name: payments-prod-readers
+spec:
+  displayName: "Payments Prod Readers"
+  description: "Read-only access to payments production topics"
+  members: [] # Use externalGroups for IdP-managed membership
+  externalGroups:
+    - support-team
+  permissions:
+    - appInstance: payments-prod
+      resourceType: TOPIC
+      patternType: LITERAL
+      name: "*"
+      permissions:
+        - topicViewConfig
+        - topicConsume

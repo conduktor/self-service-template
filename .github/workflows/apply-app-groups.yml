@@ -1,0 +1,81 @@
+name: Apply Application Groups
+# ApplicationGroups can grant permissions on every instance of an application, so they
+# are applied with an application API key (one per application), never with an
+# application instance key. See https://docs.conduktor.io/guide/tutorials/secure-application-groups
+on:
+  push:
+    branches: [main]
+    paths: ['applications/*/application-groups.yml']
+  pull_request:
+    paths: ['applications/*/application-groups.yml']
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      app: ${{ steps.find.outputs.app }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: find
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE=${{ github.event.pull_request.base.sha }}
+            HEAD=${{ github.event.pull_request.head.sha }}
+          else
+            BASE=${{ github.event.before }}
+            HEAD=${{ github.sha }}
+          fi
+
+          TARGETS=$(git diff --name-only "$BASE" "$HEAD" -- applications/ \
+            | awk -F'/' 'NF==3 && $3=="application-groups.yml" {print $2}' \
+            | sort -u)
+
+          if [ -z "$TARGETS" ]; then
+            echo "::error::No application-groups.yml changes detected under applications/"
+            exit 1
+          fi
+
+          COUNT=$(echo "$TARGETS" | wc -l)
+          if [ "$COUNT" -ne 1 ]; then
+            echo "::error::Changes must be scoped to a single application's application-groups.yml. Found: $TARGETS"
+            exit 1
+          fi
+
+          echo "app=$TARGETS" >> "$GITHUB_OUTPUT"
+          echo "Detected target: $TARGETS"
+
+  apply:
+    needs: detect
+    runs-on: ubuntu-latest
+    environment: ${{ needs.detect.outputs.app }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Install Conduktor CLI
+        run: |
+          curl -sL https://github.com/conduktor/ctl/releases/latest/download/conduktor-linux-amd64 -o conduktor
+          chmod +x conduktor
+          sudo mv conduktor /usr/local/bin/
+
+      - name: ${{ github.event_name == 'pull_request' && 'Plan' || 'Apply' }} application groups
+        run: |
+          conduktor apply \
+            -f "applications/${{ needs.detect.outputs.app }}/application-groups.yml" \
+            --enable-state \
+            ${{ github.event_name == 'pull_request' && '--dry-run' || '' }}
+        env:
+          CDK_API_KEY: ${{ secrets.CDK_API_KEY }} # application API key
+          CDK_BASE_URL: ${{ vars.CDK_BASE_URL }}
+          CDK_STATE_REMOTE_URI: ${{ vars.CDK_STATE_REMOTE_URI }}
