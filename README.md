@@ -44,15 +44,17 @@ conduktor-self-service/
 │   └── workflows/
 │       ├── apply-platform.yml      # AdminToken -- platform resources (excl. clusters)
 │       ├── apply-clusters.yml      # AdminToken -- cluster resources, scoped per instance
+│       ├── apply-app-groups.yml    # ApplicationToken -- ApplicationGroups, scoped per app
 │       └── apply-apps.yml          # ApplicationInstanceToken -- scoped per app/instance
 ├── applications/                   # App-managed resources (each team owns their folder)
-│   └── <app>/
+│   └── <app>/                      # ← root module (ApplicationGroups only)
+│       ├── main.tf                 # backend, provider
+│       ├── application-groups.tf   # Grant UI permissions (can span instances)
 │       └── <instance>/             # ← root module
 │           ├── main.tf             # backend, provider, cluster/instance variables
 │           ├── topics.tf
 │           ├── subjects.tf
 │           ├── connectors.tf
-│           ├── application-groups.tf       # Grant UI permissions
 │           └── instance-permissions.tf     # Grant access to another application
 ├── platform/                       # ← root module (platform team resources only)
 │   ├── main.tf                     # backend, provider
@@ -72,6 +74,7 @@ conduktor-self-service/
 |---|---|---|---|
 | `platform/` | Platform team | AdminToken | Applications, ApplicationInstances, Groups, ResourcePolicies, exceptions |
 | `platform/clusters/<instance>/` | Platform team | AdminToken | KafkaCluster / KafkaConnectCluster per instance |
+| `applications/<app>/` | Application team | ApplicationToken | ApplicationGroups (Console UI permissions) across the application's instances |
 | `applications/<app>/<instance>/` | Application team | ApplicationInstanceToken | Day-to-day Kafka resources |
 
 **Why `platform/` is flat.** `platform/groups.tf`, `policies.tf` and `application-<app>.tf` were separate directories in the CLI version. They are one root module here because the CLI applied them together under one state; splitting them would fragment that state for no benefit. `platform/clusters/<instance>/` stays nested because it always had its own state and credentials. Nested root modules are fine -- Terraform only reads the directory it is invoked from.
@@ -87,15 +90,17 @@ The repo ships with `dev` and `prod` as example instance names, but `dev`/`stag`
 
 ## How CI/CD Works
 
-Three workflows split the work by scope, and they apply at different points:
+Four workflows split the work by scope, and they apply at different points:
 
 | Workflow | Token | Pull request | Approval | Merge to main |
 |---|---|---|---|---|
 | `apply-apps.yml` | ApplicationInstanceToken | `terraform plan` | **`terraform apply`** | drift check |
+| `apply-app-groups.yml` | ApplicationToken | `terraform plan` | **`terraform apply`** | drift check |
 | `apply-platform.yml` | AdminToken | `terraform plan` | -- | `terraform apply` |
 | `apply-clusters.yml` | AdminToken | `terraform plan` | -- | `terraform apply` |
 
 - `apply-apps.yml` detects the changed `<app>/<instance>` folder and selects the matching GitHub Environment for a scoped token. Changes must be scoped to a single `<app>/<instance>` per PR.
+- `apply-app-groups.yml` detects a change to the `applications/<app>/` root module and selects the `<app>` GitHub Environment, which holds the application API key. Changes must be scoped to a single application per PR. See "Application groups and API keys" below.
 - `apply-platform.yml` uses the `platform` GitHub Environment and root module `platform/`.
 - `apply-clusters.yml` uses per-instance GitHub Environments (e.g. `kafka-dev`, `kafka-prod`). It detects the changed `platform/clusters/<instance>/` folder and selects the matching environment so cluster credentials resolve correctly. Changes must be scoped to a single instance per PR.
 - **Policy exceptions** go in `platform/exceptions.tf`. That module applies with an AdminToken, and Console skips ResourcePolicy validation for admin tokens. Application teams open the PR; only the platform team can approve (CODEOWNERS).
@@ -111,7 +116,7 @@ Unable to create topic, got error: Policies check failed:
 - topic-rules-dev: Partition count has to be between 1 and 3
 ```
 
-If `apply-apps.yml` applied on merge, a violation would fail on `main`, after the change had already merged. So it applies when the PR is **approved**. A policy violation fails the check while the PR is still open, and the team fixes it before merging. On merge, the workflow runs `terraform plan -detailed-exitcode` to confirm Console matches what was merged. It doesn't apply again.
+If `apply-apps.yml` applied on merge, a violation would fail on `main`, after the change had already merged. So it applies when the PR is **approved**. `apply-app-groups.yml` works the same way: application API keys also go through ResourcePolicies, so `appgroup-restrictions` violations surface at approval too. A policy violation fails the check while the PR is still open, and the team fixes it before merging. On merge, the workflow runs `terraform plan -detailed-exitcode` to confirm Console matches what was merged. It doesn't apply again.
 
 The platform and cluster workflows keep applying on merge. They use an AdminToken, which skips ResourcePolicy (that is what makes `platform/exceptions.tf` work), so applying them earlier would catch nothing.
 
@@ -124,6 +129,12 @@ Once an apply runs before merge, `main` is no longer the only record of what is 
 - **A policy failure can leave a PR partly applied.** Terraform applies resources independently. If one of three topics is rejected, the other two are already in Console and in state. Fix the rejected resource and approve again. The next apply only touches what's left.
 - **Any approval from someone with write access triggers the apply**, whether or not they are a CODEOWNER. The CODEOWNERS rule only affects what can merge, not what fires the workflow.
 
+#### The merge gate is a commit status
+
+`apply-apps.yml` and `apply-app-groups.yml` each set their own commit status on the PR's head commit, `conduktor/apply-apps` and `conduktor/apply-app-groups`. It starts as success when the PR doesn't touch that workflow's root modules, and as pending when it does. An approved apply then sets it to success or failure. Both workflows run on every PR, with no paths filter, so each status is always set.
+
+The gate isn't the `apply` job's check, for two reasons. GitHub leaves a required check pending forever when its workflow is skipped by a paths filter. And every review, including a comment, starts the workflow, whose jobs are then skipped, and GitHub counts a skipped job as passing. A comment after a failed apply could turn the check green. A commit status is only written by the workflow's own steps, and a new push starts a new commit with no status.
+
 #### Required branch protection on `main`
 
 This model depends on these settings. Without them, the gaps above stay open:
@@ -131,20 +142,59 @@ This model depends on these settings. Without them, the gaps above stay open:
 - **Require a pull request before merging**, with at least one approval
 - **Dismiss stale pull request approvals when new commits are pushed**, and **Require approval of the most recent reviewable push**, so every commit that merges was applied at approval
 - **Require review from Code Owners**
-- **Require status checks to pass**, including the `apply` job, so a PR whose apply failed can't merge
+- **Require status checks to pass**, with the commit statuses `conduktor/apply-apps` and `conduktor/apply-app-groups` as required checks, so a PR whose apply failed, or hasn't run yet, can't merge
 - **Require branches to be up to date before merging**. The workflow plans against the PR merge ref (the PR combined with the current `main`), and this keeps that ref current
 
-To limit who can trigger an apply beyond repository write access, add **required reviewers** to each `<app>-<instance>` GitHub Environment. Each apply then waits for a deployment approval from a named team.
+To limit who can trigger an apply beyond repository write access, add **required reviewers** to each `<app>-<instance>` and `<app>` GitHub Environment. Each apply then waits for a deployment approval from a named team.
 
 ### State Isolation
 
-State isolation applies to **every** root module. The `platform`, each `kafka-<instance>`, and each `<app>-<instance>` GitHub Environment carries its own `CDK_STATE_REMOTE_URI` (a distinct S3 prefix) and its own `AWS_ROLE_ARN` (an IAM role scoped to that prefix). One workflow's state cannot be read or written by another.
+State isolation applies to **every** root module. The `platform`, each `kafka-<instance>`, each `<app>`, and each `<app>-<instance>` GitHub Environment carries its own `CDK_STATE_REMOTE_URI` (a distinct S3 prefix) and its own `AWS_ROLE_ARN` (an IAM role scoped to that prefix). One workflow's state cannot be read or written by another.
 
 The workflows use GitHub OIDC federation (`aws-actions/configure-aws-credentials` with `role-to-assume`) -- no static AWS keys. Each IAM role's trust policy is pinned to its corresponding GitHub Environment.
 
 The S3 backend uses `use_lockfile = true` for native state locking, so **no DynamoDB table is required** (Terraform >= 1.10). CI parses `CDK_STATE_REMOTE_URI` into the backend's `bucket` and `key` at `terraform init` time via `-backend-config`, which is why the `backend "s3"` blocks in this repo are intentionally near-empty.
 
 **Cross-boundary references are literal strings, not remote state.** An ApplicationInstance names its cluster as `cluster = "kafka-dev"`, not via a `terraform_remote_state` data source. This is deliberate: a data source would require every application team's IAM role to have read access to the platform state, undermining the isolation above. The cost is that renaming a cluster requires a matching edit in the modules that reference it.
+
+### Protect the workflows
+
+A pull request run uses the workflow files from the PR's own branch, with the secrets of whichever GitHub Environment those files name. Branch protection and CODEOWNERS only control what merges, not what runs. Without more, anyone with write access could push a branch whose workflow prints the `platform` AdminToken. Block that with a **push ruleset**:
+
+- **Target:** all branches. Push rulesets cover the whole repository and its forks.
+- **Rule:** Restrict file paths, `.github/**/*`, which covers the workflows and CODEOWNERS.
+- **Bypass list:** the platform team.
+
+Changes to `.github/` then only come from the platform team. This relies on every credential being an environment secret, never a repository secret, and on each IAM role's OIDC trust being pinned to its environment, as described above.
+
+On GitLab, keep the CI/CD configuration in a separate project the platform team controls (a CI/CD configuration file in another project, or a pipeline execution policy), and keep the tokens in protected environments.
+
+### Application groups and API keys
+
+An ApplicationGroup can grant permissions on *any* instance of its application, so a dev instance key that manages groups could grant someone access to prod. This repo therefore uses three kinds of credential, and never lets an instance key touch ApplicationGroups:
+
+| Credential | Created by | Scope | Used by |
+|---|---|---|---|
+| Admin API key | Platform admin | Everything, bypasses ResourcePolicies | `apply-platform.yml`, `apply-clusters.yml` |
+| Application API key | An owner of the application | Reads the application and manages its ApplicationGroups across every instance; no Kafka resources, can't create keys. Goes through ResourcePolicies | `apply-app-groups.yml` |
+| Application instance API key | An owner of the application | Kafka resources of one instance | `apply-apps.yml` |
+
+Because an application API key reaches every instance, keep it in the `<app>` GitHub Environment only, and give that environment required reviewers. Requires Console 1.49.0 or later. See [Secure application groups across environments](https://docs.conduktor.io/guide/tutorials/secure-application-groups).
+
+#### Turn on strict application group security
+
+Once groups are applied with application API keys, set `CDK_APPLICATIONGROUPSTRICTSECURITY=true` (`application_group_strict_security: true`) in your Console configuration. With it on, any application instance key that tries to create or change an ApplicationGroup gets a `403`, so the dev-key-reaches-prod gap is closed in Console itself, not just by repo convention. It's off by default. With the official Helm chart:
+
+```yaml
+config:
+  application_group_strict_security: true
+# or, as an environment variable:
+# extraEnvVars:
+#   - name: CDK_APPLICATIONGROUPSTRICTSECURITY
+#     value: "true"
+```
+
+If you're adopting this on an existing Console, run **Settings** > **Diagnostics** > **App group security** first to see whether an instance key has already reached beyond its own environment, and move every pipeline that applies ApplicationGroups to an application API key before you turn the setting on.
 
 ## Onboarding
 
@@ -162,28 +212,39 @@ The S3 backend uses `use_lockfile = true` for native state locking, so **no Dyna
 6. Create a `kafka-<instance>` GitHub Environment for each cluster instance (at minimum `kafka-dev`, `kafka-prod`) with:
    - `CDK_API_KEY`, `CDK_BASE_URL`, `CDK_STATE_REMOTE_URI`, `AWS_ROLE_ARN` as above, scoped to that instance
    - Cluster credential secrets: `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_CREDENTIALS`, `SR_USER`, `SR_PASSWORD`, `KAFKA_CONNECT_URL`, `KAFKA_CONNECT_USERNAME`, `KAFKA_CONNECT_PASSWORD`
+7. Run Console 1.49.0 or later with strict application group security on (see "Application groups and API keys").
 
 ### Onboard a new application
 
 #### Platform team
 
 1. Create `platform/application-<app>.tf` with the `conduktor_console_application_v1` (its `spec.owner` referencing a Group) and one `conduktor_console_application_instance_v1` per instance. Topic/Connector/Subject policies go in the instance's `policy_ref`; ApplicationGroup policies go on the Application
-2. Create an IAM role per app/instance scoped to its state prefix (e.g. `s3://conduktor-state/<app>/<instance>/`), with OIDC trust pinned to the GitHub Environment
+2. Create an IAM role per app/instance scoped to its state prefix (e.g. `s3://conduktor-state/<app>/<instance>/`), plus one for the application's groups (e.g. `s3://conduktor-state/<app>/application-groups/`), each with OIDC trust pinned to its GitHub Environment
 3. Create GitHub Environments (`<app>-<instance>`) with:
-   - `CDK_API_KEY` (secret) -- ApplicationInstanceToken, from `conduktor token create application-instance -i <instance> <name>`
+   - `CDK_API_KEY` (secret) -- ApplicationInstanceToken, from an application owner (see below)
    - `CDK_BASE_URL` (variable) -- Console URL
    - `CDK_STATE_REMOTE_URI` (variable) -- e.g., `s3://conduktor-state/<app>/<instance>/`
    - `AWS_ROLE_ARN` (variable) -- the IAM role from step 2
-4. Scaffold `applications/<app>/<instance>/main.tf` (copy from `applications/payments/dev/main.tf`, adjusting the `cluster` and `app_instance` defaults)
+   Also create an `<app>` GitHub Environment for ApplicationGroups:
+   - `CDK_API_KEY` (secret) -- ApplicationToken, from an application owner (see below)
+   - `CDK_BASE_URL` (variable) -- Console URL
+   - `CDK_STATE_REMOTE_URI` (variable) -- e.g., `s3://conduktor-state/<app>/application-groups/`
+   - `AWS_ROLE_ARN` (variable) -- the groups IAM role from step 2
+4. Scaffold `applications/<app>/main.tf` and `applications/<app>/<instance>/main.tf` (copy from `applications/payments/`, adjusting the `cluster` and `app_instance` defaults)
 5. Add CODEOWNERS entry: `/applications/<app>/  @org/<app>-team @org/platform-team`
 6. Grant the team repo write access
 
 #### Application team
 
-1. Add [Topics](https://docs.conduktor.io/guide/reference/kafka-reference#topic) to `applications/<app>/<instance>/topics.tf`, matching the ApplicationInstance resource prefix (also [Subjects](https://docs.conduktor.io/guide/reference/kafka-reference#subject) and [Connectors](https://docs.conduktor.io/guide/reference/kafka-reference#connector) as needed)
-2. Add `application-groups.tf` to set up Console UI permissions
-3. Add `instance-permissions.tf` if cross-team topic access is needed
-4. Open a PR. `terraform plan` shows the change. When a reviewer approves, the workflow applies it, and ResourcePolicy violations surface at that point. Merge once the apply check is green.
+1. Mint the API keys for the GitHub Environments. Only an owner of the application (a member of the Console Group in `spec.owner`) can create them, in the **API Keys** tab of the application in Console or with the CLI, authenticated as that owner:
+   ```bash
+   conduktor token create application --application=<app> <app>-groups-ci               # -> <app> environment
+   conduktor token create application-instance -i=<app>-<instance> <app>-<instance>-ci  # -> <app>-<instance> environment
+   ```
+2. Add [Topics](https://docs.conduktor.io/guide/reference/kafka-reference#topic) to `applications/<app>/<instance>/topics.tf`, matching the ApplicationInstance resource prefix (also [Subjects](https://docs.conduktor.io/guide/reference/kafka-reference#subject) and [Connectors](https://docs.conduktor.io/guide/reference/kafka-reference#connector) as needed)
+3. Add `applications/<app>/application-groups.tf` to set up Console UI permissions (one root module for all instances)
+4. Add `instance-permissions.tf` if cross-team topic access is needed
+5. Open a PR. `terraform plan` shows the change. When a reviewer approves, the workflow applies it, and ResourcePolicy violations surface at that point. Merge once the apply check is green.
 
 No workflow changes needed -- the detection logic handles new applications automatically.
 

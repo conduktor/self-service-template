@@ -7,22 +7,31 @@ name: Apply Application Resources
 # Applying on approval moves that failure in front of the merge: a rejected
 # apply leaves the PR unmergeable instead of breaking main. See README
 # "Apply on approval" for the trade-offs and the branch protection it needs.
+#
+# The merge gate is the commit status `conduktor/apply-apps`, not a job check.
+# This workflow sets it on every PR head commit: success when the PR touches no
+# instance root module, pending until an approved apply, then success or
+# failure. Skipped runs (non-approval reviews) never touch it. That's also why
+# pull_request has no paths filter: a required status that is never set would
+# block the PR forever.
 on:
   pull_request:
-    paths: ['applications/**']
   pull_request_review:
     types: [submitted]
   push:
     branches: [main]
-    paths: ['applications/**']
+    paths: ['applications/*/*/**'] # instance root modules; apply-app-groups.yml owns applications/<app>/*
 
 permissions:
   id-token: write
   contents: read
+  statuses: write
 
 env:
   AWS_REGION: us-east-1
   TF_IN_AUTOMATION: "1"
+  STATUS_CONTEXT: conduktor/apply-apps
+  GH_TOKEN: ${{ github.token }}
 
 jobs:
   detect:
@@ -39,6 +48,13 @@ jobs:
 
       - id: find
         run: |
+          status() {
+            [ "${{ github.event_name }}" = "push" ] && return 0
+            gh api "repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
+              -f state="$1" -f context="$STATUS_CONTEXT" -f description="$2" \
+              -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null
+          }
+
           if [ "${{ github.event_name }}" = "push" ]; then
             BASE=${{ github.event.before }}
             HEAD=${{ github.sha }}
@@ -47,23 +63,26 @@ jobs:
             HEAD=${{ github.event.pull_request.head.sha }}
           fi
 
+          # NF>=4 skips the application-level root module, applications/<app>/*
           TARGETS=$(git diff --name-only "$BASE" "$HEAD" -- applications/ \
-            | awk -F'/' 'NF>=3 {print $2 "/" $3}' \
+            | awk -F'/' 'NF>=4 {print $2 "/" $3}' \
             | sort -u)
 
           if [ -z "$TARGETS" ]; then
-            # pull_request_review has no `paths` filter, so approvals of PRs
-            # that don't touch applications/ land here -- nothing to do.
-            if [ "${{ github.event_name }}" = "pull_request_review" ]; then
-              echo "Approved PR does not touch applications/; nothing to apply."
-              exit 0
+            if [ "${{ github.event_name }}" = "push" ]; then
+              echo "::error::No valid app/instance changes detected under applications/"
+              exit 1
             fi
-            echo "::error::No valid app/instance changes detected under applications/"
-            exit 1
+            # pull_request and pull_request_review have no paths filter, so
+            # PRs that don't touch an instance land here -- nothing to do.
+            status success "No application instance changes"
+            echo "PR does not touch an application instance; nothing to apply."
+            exit 0
           fi
 
           COUNT=$(echo "$TARGETS" | wc -l)
           if [ "$COUNT" -ne 1 ]; then
+            status failure "Changes must be scoped to a single app/instance"
             echo "::error::Changes must be scoped to a single app/instance folder. Found: $TARGETS"
             exit 1
           fi
@@ -73,8 +92,15 @@ jobs:
 
           VALID_INSTANCES="dev stag prod"
           if ! echo "$VALID_INSTANCES" | grep -qw "$INSTANCE"; then
+            status failure "Unknown instance '$INSTANCE'"
             echo "::error::Unknown instance '$INSTANCE'. Must be one of: $VALID_INSTANCES"
             exit 1
+          fi
+
+          if [ "${{ github.event_name }}" = "pull_request_review" ]; then
+            status pending "Applying $APP/$INSTANCE"
+          else
+            status pending "Approve the PR to apply $APP/$INSTANCE"
           fi
 
           echo "app=$APP" >> "$GITHUB_OUTPUT"
@@ -132,7 +158,7 @@ jobs:
 
       # This is where ResourcePolicy violations surface, as
       #   Policies check failed: - <policy>: <errorMessage>
-      # A failed apply fails the check and blocks the merge.
+      # A failed apply sets the status to failure and blocks the merge.
       - name: Terraform apply (on approval)
         if: github.event_name == 'pull_request_review'
         run: terraform apply -input=false -no-color -auto-approve tfplan
@@ -156,3 +182,20 @@ jobs:
         env:
           CDK_BASE_URL: ${{ vars.CDK_BASE_URL }}
           CDK_API_KEY: ${{ secrets.CDK_API_KEY }}
+
+      - name: Report status
+        if: always() && github.event_name != 'push'
+        working-directory: .
+        run: |
+          if [ "${{ job.status }}" = "success" ] && [ "${{ github.event_name }}" = "pull_request_review" ]; then
+            STATE=success; DESC="Applied ${{ needs.detect.outputs.app }}/${{ needs.detect.outputs.instance }}"
+          elif [ "${{ job.status }}" = "success" ]; then
+            exit 0 # plan only; stays pending until an approved apply
+          elif [ "${{ github.event_name }}" = "pull_request_review" ]; then
+            STATE=failure; DESC="Apply failed; fix and re-approve"
+          else
+            STATE=failure; DESC="Plan failed"
+          fi
+          gh api "repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
+            -f state="$STATE" -f context="$STATUS_CONTEXT" -f description="$DESC" \
+            -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null
